@@ -96,6 +96,7 @@ SillyTavern is a power frontend. Most JSON is parsed, normalized, then transform
     - Character card embedded character_book -> ST world info format.
   - getWorldInfoPrompt(...)
     - Produces worldInfoBefore/worldInfoAfter/anBefore/anAfter/depth entries.
+    - Keys and collected content pass through `substituteParams`, so `{{getvar}}` and other variable macros resolve at scan/collection time. See §9.6.
 
 - public/scripts/utils.js
   - parseJsonFile(file)
@@ -668,6 +669,8 @@ Practical rule for V3 authors:
 - 5: EMTop
 - 6: EMBottom
 - 7: outlet
+
+Entry `key` arrays and `content` strings pass through `substituteParams` during WI scanning and collection, so `{{getvar}}` and other variable macros can read engine-side STScript state at activation and prompt-injection time. See §9.6 for the resolution path.
 
 ### World Info/Lorebook key meanings and LLM prompt impact
 
@@ -1311,6 +1314,8 @@ This table matches the `world_info_position` enum documented earlier in this fil
 
 Scanning respects: entry enabled/disabled state, insertion order (lower = earlier in the merged block), recursion depth (WI entries can trigger other entries), and the token budget (entries that would bust the budget are dropped).
 
+Both entry `key` arrays and collected `content` strings pass through `substituteParams`, so variable macros (`{{getvar}}` and friends) read engine-side STScript state at scan and collection time. See §9.6 for the resolution path, which is what makes STScript variables visible to lorebook activation and content on the same turn.
+
 ---
 
 ### Step 3 — Extension prompt gathering
@@ -1439,3 +1444,101 @@ After the messages array is assembled, it is transformed per provider:
 ### Text completion equivalent
 
 For text completion APIs (`textgenerationwebui`, `kobold`, `novel`), the same character card and WI data is assembled but collapsed into a **single string** via the context template (`story_string` in 5.4). The Handlebars-like template slots (`{{system}}`, `{{wiBefore}}`, `{{description}}`, `{{personality}}`, `{{scenario}}`, `{{wiAfter}}`, `{{persona}}`, etc.) are filled with the same resolved values from Steps 1–3. The instruct mode template then wraps each turn with input/output sequence tags (e.g. `[INST]...[/INST]`), inserts the system sequence at the top, and handles the last-output prefix for the model's generation start.
+
+---
+
+## 9) STScript runtime: engine-side state, dice, control flow, and automation
+
+SillyTavern ships a runtime layer that executes outside the model: deterministic dice, persistent variables scoped to a chat, control-flow primitives, prompt injection from script, and a Quick Reply automation harness that runs scripts on engine events. Together these form a "hard" layer the model cannot override, complementary to the "soft" prose layer in cards and lorebooks. The subsections below document each subsystem with the source references that govern its behavior.
+
+All citations in this section were verified against the SillyTavern source. Treat them as the authoritative reference when authoring pipeline agents that produce STScript artifacts, variable schemas, or engine-state-aware lorebook entries.
+
+## 9.1 Dice and randomness macros
+
+- `{{roll::FORMULA}}` — `public/scripts/macros/definitions/core-macros.js:303`. Backed by the `droll` library (imported at `core-macros.js:1`). Validation at `:327` (`droll.validate`); roll executed at `:333` (`droll.roll`). Bare digit input is coerced to `1dX` at `:323-324`. Invalid formulas produce a warning and an empty string (`:328-331`); a failed roll likewise yields an empty string (`:334`). Return type declared `INTEGER` at `:315`. Accepts standard droll syntax (`NdM`, `+/-` modifiers).
+- `{{random::a::b::...}}` — `core-macros.js:340`. Uses `seedrandom('added entropy.', { entropy: true })` at `:356`. Re-rolls on every macro resolution; non-deterministic across re-renders.
+- `{{pick::a::b::...}}` — `core-macros.js:363`, handler at `:374`. Seed is a hash of `[chatIdHash, contentHash, globalOffset, rerollSeed]` at `:388-403`. Stable per chat and per document position via `globalOffset`: two identical `{{pick::}}` instances at different positions yield different results, while the same position is stable across re-renders. Reset via `/reroll-pick`, which writes `chat_metadata.pick_reroll_seed` (`:366`, `:398`).
+- Resolution timing: all three resolve through `substituteParams` during prompt assembly; the model receives the resolved value, never the macro text. For the lorebook-specific resolution path see §9.6.
+- Note: `{{random}}` is not stable within a turn; only `{{pick}}` is. Agents that need a single resolved value referenced twice in one response must use `{{pick}}` or write the value to a variable first via `/setvar`.
+
+## 9.2 Variables — storage, scope, persistence
+
+- Local commands: `getLocalVariable` (`public/scripts/variables.js:22`), `setLocalVariable` (`:48`). Stored under `chat_metadata.variables` (`:23-24`, `:53-54`, written at `:72`/`:77`).
+- Global commands: stored under `extension_settings.variables.global` (`:84`, `:112`).
+- Command surface present in `variables.js`: `/setvar`, `/getvar`, `/addvar`, `/incvar`, `/decvar`, plus `*globalvar` equivalents.
+- Indexed / structured access: when `args.index` is present (`:28`, `:57`), the stored string is `JSON.parse`d (`:59`) and written back via `convertValueType(value, args.as)` (`:65`, `:70`). Values are persisted as JSON strings, enabling arrays and objects as values.
+- `as=` accepted types — `public/scripts/utils.js:208-269`, normalized via `.trim().toLowerCase()` at `:213`:
+
+| `as=` | Coercion | Failure mode |
+|---|---|---|
+| `string`, `str` | `String(value)` (`:214-216`) | — |
+| `null` | literal `null` (`:218-219`) | — |
+| `undefined`, `none` | literal `undefined` (`:221-223`) | — |
+| `number` | `Number(value)` (`:225-226`) | `NaN` on unparseable input |
+| `int` | `parseInt(value, 10)` (`:228-229`) | `NaN` on unparseable input |
+| `float` | `parseFloat(value)` (`:231-232`) | `NaN` on unparseable input |
+| `boolean`, `bool` | `isTrueBoolean(value)` (`:234-236`) | — |
+| `list`, `array` | `JSON.parse` (`:238-249`) | returns `[]` on parse failure or non-array; silently swallowed |
+| `object`, `dict`, `dictionary` | `JSON.parse` (`:251-263`) | returns `{}` on parse failure or non-object; silently swallowed |
+| anything else | passthrough (`default: return value` at `:266-267`) | — |
+
+  Early-out: if `value` is a `SlashCommandClosure` or `type` is not a string, the original value is returned unchanged (`:209-211`).
+- Persistence across branch: `saveChat` builds `const metadata = { ...chat_metadata, ...(withMetadata||{}) }` at `public/script.js:7348`; branch creation passes only `{ main_chat: ... }` as `withMetadata` (`public/scripts/bookmarks.js:199`, `:231`). A branch therefore snapshots current variables forward at branch time; the branch then diverges.
+- Persistence across swipe: variables live in `chat_metadata`, which is chat-level state separate from the message/swipe array. Swiping the last message does **not** roll back variables. A `/setvar` executed during a swiped-away generation stays applied. State is chat-scoped, not message-scoped.
+- Note: `as=array` and `as=object` swallow malformed JSON to `[]`/`{}` rather than throwing or preserving the prior value. Pipeline agents that define structured variables must guarantee initializers the engine can round-trip, or risk silent state loss. Pair with the idempotency rule in §9.5: a per-turn script that re-runs against a now-malformed structured variable can quietly reset it to empty.
+
+## 9.3 Math and control flow
+
+- Math commands (all in `public/scripts/variables.js`): `/add` (`:1587`), `/mul` (`:1622`), `/max` (`:1657`), `/min` (`:1692`), `/sub` (`:1727`), `/div` (`:1762`), `/mod` (`:1798`), `/pow` (`:1834`), `/abs` (`:1955`), `/sqrt` (`:1983`), `/round` (`:2011`), `/len` (`:2039`). Operands accept literals, variable names, or JSON arrays.
+- `/if` — `variables.js:1298`. Operators (`:1321-1329`): `eq`, `neq`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`, `not`. `else=` is a named arg (`:1333`); both body and else accept closures or subcommands. With no `right` operand the test defaults to truthiness (`:1358-1360`): non-empty string, non-zero number, `true`, or `on` are truthy. `splitUnnamedArgument` is on (`:1344`).
+- `/while` — `variables.js:1399`. Iteration cap `MAX_LOOPS = 100` (`:20`); `guard=off` raises the cap to `Number.MAX_SAFE_INTEGER` (`:306-307`). `/times` shares the same guard (`:366`).
+- `/abort` — registered in `public/scripts/slash-commands.js`; halts the running closure or STScript chain.
+- `{{pipe}}` — carries the previous command's return value into the next across `|`. Defined as `'pipe': () => scope.pipe` in `public/scripts/slash-commands/SlashCommandClosure.js:61`.
+
+## 9.4 `/inject` (STScript prompt injection)
+
+- Callback `injectCallback` at `public/scripts/slash-commands.js:3778`; argument schema at `:2892-2939`.
+- Parameters:
+  - `id` — required; reused id overwrites in place; passing an empty value deletes (`:3820`).
+  - `position` — `before` / `after` / `chat` / `none`, mapped to `extension_prompt_types.BEFORE_PROMPT` / `IN_PROMPT` / `IN_CHAT` / `NONE` at `:3780-3783`. Default `after`.
+  - `depth` — default `4`.
+  - `scan` — default `false`. When `true`, the injected text participates in WI keyword scanning on the same turn.
+  - `role` — `system` / `assistant` / `user`.
+  - `ephemeral` — default `false`. Ephemeral injects are removed after the generation completes (`:3826-3833`).
+  - `filter` — closure gate evaluated before the inject takes effect.
+- Storage: kept in `chat_metadata.script_injects[id]` (`:3812-3818`). The map is keyed by `id`, so reusing an `id` overwrites.
+- Removal: `/flushinject <id>` removes one inject; bare `/flushinject` removes all (`:3871-3884`).
+- Delivery into the prompt: fed via `setExtensionPrompt` under prefix `script_inject_` (`SCRIPT_PROMPT_KEY` at `:3771`, call at `:3823`). This shares the depth mechanism with the Author's Note and positioned WI entries, so an `IN_CHAT` inject interleaves with chat messages at its `depth` alongside WI entries.
+- Ordering versus WI scanning: an `executeBeforeGeneration` inject fires at `GENERATION_AFTER_COMMANDS` (`public/script.js:4263`), which runs **before** `getWorldInfoPrompt` (`public/script.js:4577`). A `beforeGeneration` `/inject` with `scan=true` can therefore trigger lorebook entries on the same turn — engine state can drive WI activation directly.
+
+## 9.5 Quick Reply auto-execute (the game loop)
+
+The Quick Reply extension binds STScript handlers to engine events. Together these provide the per-turn automation surface that allows a Quick Reply set to behave as a game loop.
+
+- Master gate: `settings.isEnabled` (`public/scripts/extensions/quick-reply/src/QuickReplySettings.js:18`), checked in `AutoExecuteHandler.checkExecute()` (`AutoExecuteHandler.js:16-18`). This is the "Allow auto-execute" toggle: off means nothing auto-fires.
+- Event bindings (`public/scripts/extensions/quick-reply/index.js`):
+  - `executeOnStartup` → `handleStartup` at init (`:221`)
+  - `executeOnChatChange` → `CHAT_CHANGED` (`:61`)
+  - `executeOnUser` → `USER_MESSAGE_RENDERED`, registered via `makeFirst` (`:68`)
+  - `executeOnAi` → `CHARACTER_MESSAGE_RENDERED`, `makeFirst` (`:78`)
+  - `executeOnGroupMemberDraft` → `GROUP_MEMBER_DRAFTED` (`:83`)
+  - WI-activation hook → `WORLD_INFO_ACTIVATED` → `handleWIActivation`, matched by `automationId` (`:88`; matching logic at `AutoExecuteHandler.js:85-102`)
+  - `executeOnNewChat` → `CHAT_CREATED` / `GROUP_CHAT_CREATED` (`:93-94`)
+  - `executeBeforeGeneration` → `GENERATION_AFTER_COMMANDS` (`:107`)
+- Firing order is event-driven, not a fixed list. Within a normal turn the practical sequence is: `CHAT_CREATED` (new chat only) → `CHAT_CHANGED` → `USER_MESSAGE_RENDERED` → generation [`GENERATION_AFTER_COMMANDS` = `executeBeforeGeneration`, then `WORLD_INFO_ACTIVATED` during the WI scan] → `CHARACTER_MESSAGE_RENDERED`. WI-activation handlers fire mid-generation, not after.
+- `preventAutoExecute` flag (`QuickReply.js:39`, default `true`): pushed onto `preventAutoExecuteStack` while the QR runs (`AutoExecuteHandler.js:23`); `checkExecute` reads the stack top (`:17`). It does not stop the QR itself from auto-firing — its own `executeOnX` flag controls that. It prevents that QR's execution from cascading into further auto-executes. Default-true means cascades are off unless explicitly opted in.
+- `executeOnAi` firing across swipes, regenerates, and continues:
+  - Non-streaming path (`saveReply`, `public/script.js:6588`): emits on every branch — `type === 'swipe'` at `:6635`, `type === 'append'` / `'continue'` at `:6660`, `type === 'appendFinal'` at `:6682`, normal / regenerate at `:6725`.
+  - Streaming success (`finalizeIntermediaryMessage`, called by `onFinishStreaming` at `:3751`): emits at `:3742` for all types except `'impersonate'` (`:3741`). Swipes and continues do fire here.
+  - Streaming error (`onErrorStreaming` at `:3762`): emits at `:3771` only if `type ∉ ['swipe', 'impersonate', 'continue']` (`:3769-3770`). Swipes and continues are silently suppressed on a streaming error; the non-streaming abort path is not equivalently suppressed.
+  - `impersonate` never fires `executeOnAi` — that path generates user-side text, not the AI's turn.
+- Note: the only realistic miss for `executeOnAi` is a streaming generation that errors mid-flight on a swipe or `/continue`, followed by a manual reroll. Per-turn bookkeeping scripts (HP regen, condition tick, encounter clock, variable persistence) must therefore be **idempotent and safe to re-run**. Combined with the `as=array`/`as=object` silent-swallow rule in §9.2, the failure mode to design out is: script fires twice, re-parses a now-malformed structured variable, and quietly resets it to `[]` or `{}`.
+
+## 9.6 Macro resolution order inside lorebook entries
+
+Soft-tier lorebook text can read hard-tier engine state via `{{getvar}}`. The resolution path matters for pipeline agents that want to drive WI activation from variables (an arc id, an encounter id, an HP threshold, a condition flag).
+
+- Keys are macro-substituted **at scan time, before matching**: `substituteParams(key)` runs immediately before `matchKeys` (`public/scripts/world-info.js:5075-5076`; secondary keys at `:5107-5108`). A `{{getvar::arc}}` in a key resolves before keyword matching, so engine state can drive activation.
+- Content is substituted **when the entry is collected, after passing activation and probability**: `entry.content = substituteParams(entry.content)` at `world-info.js:5211`. The in-source comment notes the substitution is "for both this checking and also future processing" — the resolved content feeds recursion scanning and the final prompt.
+- `{{getvar}}` is a registered macro (`public/scripts/macros/definitions/variable-macros.js:99`; `{{getglobalvar}}` at `:247`), so it resolves anywhere `substituteParams` runs.
+- Net for pipeline agents: soft-tier lorebook text can read hard-tier engine state via `{{getvar}}`, resolved at WI scan and collection time during generation, using the variable values current at that moment. This is the bridge from engine-owned state to model-visible narration. Compare against §1.2 (`getWorldInfoPrompt`), §5.2 (entry key fields), and §8 Step 2 (WI scanning).
